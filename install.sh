@@ -35,7 +35,9 @@ say "Installing ${B}iiser-login${N} ($VERSION) to $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
-curl -fsSL "$URL" -o "$tmp" || die "download failed: $URL"
+# Time limits and retries, so a stalled connection fails instead of hanging.
+curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 \
+    "$URL" -o "$tmp" || die "download failed: $URL"
 head -n1 "$tmp" | grep -q '^#!.*bash' || die "downloaded file is not the iiser-login script."
 chmod 755 "$tmp"
 mv -f "$tmp" "$INSTALL_DIR/iiser-login"

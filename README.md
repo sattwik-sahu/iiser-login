@@ -92,6 +92,7 @@ Check `tail -30 ~/.cache/iiser-login.log` first.
 
 - **`No portal redirect found`**: the portal changed how it redirects; the raw response is in the log.
 - **`Login failed`**: usually a wrong password. `iiser-login --stop`, then `--start` again.
+- **The install command hangs**: press Ctrl-C and run it again. To make the first download give up on its own, add a time limit: `curl -fsSL -m 60 https://raw.githubusercontent.com/sattwik-sahu/iiser-login/main/install.sh | sh`.
 - **Watcher gone after a reboot**: expected. Run `iiser-login --start`.
 
 ## Migrating from the old version
