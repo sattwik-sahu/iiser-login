@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# Auto-login for the IISER Bhopal FortiGate captive portal.
+#
+# Your password is never written to disk. Run `iiser-login --start` once after
+# each boot: it asks for your username and password, then leaves a background
+# watcher running that keeps the session alive and logs in again whenever you
+# get dropped. The credentials live only in that process's memory and are
+# gone when it stops or the machine shuts down.
+#
+# Usage: iiser-login            # log in once (prompts)
+#        iiser-login --start    # prompt once, then keep you logged in in the background
+#        iiser-login --stop     # stop the background watcher
+#        iiser-login --status   # is the watcher running?
+#        iiser-login --watch    # same as --start, but stays in the foreground
+
+set -u
+
+PROBE_URL="http://detectportal.firefox.com/success.txt"   # same check Firefox uses
+CONF_FILE="${IISER_CONF_FILE:-$HOME/.config/iiser-login/config}"   # optional, no secrets
+LOG_FILE="${IISER_LOG:-$HOME/.cache/iiser-login.log}"
+RUN_DIR="${XDG_RUNTIME_DIR:-/tmp}"                     # tmpfs, cleared at reboot
+PID_FILE="$RUN_DIR/iiser-login-$(id -u).pid"
+UA="Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"
+mkdir -p "$(dirname "$LOG_FILE")"
+log() { echo "$(date '+%F %T') - $*" | tee -a "$LOG_FILE" >&2; }
+
+# ---- settings (optional; never put the password here) --------------------
+[ -r "$CONF_FILE" ] && . "$CONF_FILE"
+
+# Not exported: these stay inside this process and never reach a child's
+# environment.
+IISER_USER="${IISER_USER:-}"
+IISER_PASS=""
+export -n IISER_USER IISER_PASS 2>/dev/null
+
+# -sS: quiet, but still print errors (e.g. certificate failures) to the log
+CURL=(curl -4 -sS -m 15 -A "$UA")       # -4: the portal usually only intercepts IPv4
+# Portal is reached by IP, so its certificate won't match. Default: skip the check.
+[ "${IISER_INSECURE:-1}" = 1 ] && CURL+=(-k)
+
+ask_creds() {
+    local u
+    read -rp "Username${IISER_USER:+ [$IISER_USER]}: " u
+    [ -n "$u" ] && IISER_USER="$u"
+    read -rsp "Password: " IISER_PASS; echo
+    [ -n "$IISER_USER" ] && [ -n "$IISER_PASS" ]
+}
+
+# ---- helpers -------------------------------------------------------------
+online() {
+    [ "$("${CURL[@]}" "$PROBE_URL" 2>/dev/null | tr -d '\r\n')" = "success" ]
+}
+
+watcher_pid() {
+    local pid
+    pid=$(cat "$PID_FILE" 2>/dev/null) || return 1
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo "$pid"
+}
+
+# Returns 0 = logged in, 1 = portal/network problem, 2 = portal rejected the credentials
+login() {
+    # 1. Probe: an intercepted request returns either a Location header or a
+    #    JS/meta redirect pointing at .../fgtauth?<magic>
+    local probe auth_url origin jar page magic redir resp
+    probe=$("${CURL[@]}" -D - "$PROBE_URL")
+
+    if [ "$(printf '%s' "$probe" | tail -n1 | tr -d '\r')" = "success" ]; then
+        log "Already online."
+        ALREADY_ONLINE=1
+        return 0
+    fi
+
+    auth_url=$(printf '%s' "$probe" \
+        | grep -oP 'https?://[^"'"'"'\s<>]+/fgtauth\?[^"'"'"'\s<>&]+' | head -n1)
+
+    if [ -z "$auth_url" ]; then
+        log "No portal redirect found. Raw probe response saved to log."
+        printf '%s\n' "$probe" >> "$LOG_FILE"
+        return 1
+    fi
+    origin=$(grep -oP '^https?://[^/]+' <<<"$auth_url")
+    log "Portal: $auth_url"
+
+    # 2. Fetch the login page (keeps cookies, reads the form's hidden fields)
+    jar=$(mktemp); trap 'rm -f "$jar"' RETURN
+    page=$("${CURL[@]}" -c "$jar" -b "$jar" "$auth_url" 2>>"$LOG_FILE")
+    magic=$(grep -oP 'name="magic"\s+value="\K[^"]+' <<<"$page" | head -n1)
+    redir=$(grep -oP 'name="4Tredir"\s+value="\K[^"]+' <<<"$page" | head -n1)
+    [ -z "$magic" ] && magic="${auth_url#*fgtauth\?}"     # fall back to the URL
+    [ -z "$redir" ] && redir="$PROBE_URL"
+
+    # 3. Submit. The password goes to curl through a pipe (printf is a shell
+    #    builtin), never on curl's command line, where `ps` would show it to
+    #    every user on this machine.
+    resp=$(printf '%s' "$IISER_PASS" | "${CURL[@]}" -b "$jar" -c "$jar" \
+        -X POST "$origin/" 2>>"$LOG_FILE" \
+        -H "Origin: $origin" -H "Referer: $auth_url" \
+        --data-urlencode "4Tredir=$redir" \
+        --data-urlencode "magic=$magic" \
+        --data-urlencode "username=$IISER_USER" \
+        --data-urlencode "password@-")
+
+    # 4. Verify
+    sleep 1
+    if online; then
+        log "Login successful."
+        local ka
+        ka=$(grep -oP 'https?://[^"'"'"'\s<>]+/keepalive\?[^"'"'"'\s<>]+' <<<"$resp" | head -n1)
+        if [ -n "$ka" ]; then KEEPALIVE="$ka"; log "Keepalive URL: $ka"; fi
+        return 0
+    fi
+    log "Login failed. Portal response saved to log."
+    printf '%s\n' "$resp" >> "$LOG_FILE"
+    return 2
+}
+
+watch_loop() {
+    KEEPALIVE=""
+    log "Watcher started (pid $$)."
+    while true; do
+        if online; then
+            # Refresh the portal session so it doesn't time out
+            [ -n "$KEEPALIVE" ] && "${CURL[@]}" -o /dev/null "$KEEPALIVE" 2>>"$LOG_FILE"
+        else
+            log "Offline - logging in again."
+            login
+        fi
+        sleep 60 & wait $!     # wait, unlike sleep, lets --stop take effect at once
+    done
+}
+
+# Ask until the portal accepts the credentials (or we are already online,
+# in which case they can't be checked yet).
+get_checked_creds() {
+    local tries=0 rc
+    ALREADY_ONLINE=0
+    while [ $tries -lt 3 ]; do
+        tries=$((tries + 1))
+        ask_creds || { echo "Username and password are both required." >&2; continue; }
+        login; rc=$?
+        [ $rc -eq 2 ] && { echo "The portal rejected that. Try again." >&2; continue; }
+        [ "$ALREADY_ONLINE" = 1 ] && \
+            echo "Note: you were already online, so the password could not be checked yet." >&2
+        return 0
+    done
+    return 1
+}
+
+# ---- main ----------------------------------------------------------------
+case "${1:-}" in
+--start)
+    if pid=$(watcher_pid); then
+        echo "Already running (pid $pid). Use --stop first to change credentials."
+        exit 0
+    fi
+    get_checked_creds || exit 1
+    # Hand the credentials to a detached copy of this script through a pipe:
+    # not on the command line, not in the environment, not in a file.
+    printf '%s\n%s\n' "$IISER_USER" "$IISER_PASS" \
+        | setsid "$0" --daemon >/dev/null 2>&1 &
+    IISER_PASS=""
+    sleep 1
+    if pid=$(watcher_pid); then
+        echo "Watcher running in the background (pid $pid). Log: $LOG_FILE"
+    else
+        echo "Watcher failed to start; see $LOG_FILE" >&2; exit 1
+    fi
+    ;;
+--daemon)   # internal: started by --start
+    IFS= read -r IISER_USER; IFS= read -r IISER_PASS
+    exec </dev/null
+    ulimit -c 0                          # no core dump that could hold the password
+    trap '' HUP
+    exec 9>"$PID_FILE.lock"
+    flock -n 9 || { log "Another watcher is already running."; exit 1; }
+    echo $$ > "$PID_FILE"
+    trap 'kill $(jobs -p) 2>/dev/null; rm -f "$PID_FILE"; log "Watcher stopped."; exit 0' TERM INT
+    watch_loop
+    ;;
+--stop)
+    if pid=$(watcher_pid); then
+        kill "$pid" && echo "Stopped watcher (pid $pid)."
+    else
+        echo "Not running."
+    fi
+    ;;
+--status)
+    if pid=$(watcher_pid); then echo "Running (pid $pid)."; else echo "Not running."; exit 1; fi
+    ;;
+--watch)
+    ulimit -c 0
+    get_checked_creds || exit 1
+    watch_loop
+    ;;
+"")
+    online && { log "Already online."; exit 0; }
+    ask_creds || exit 1
+    login
+    ;;
+*)
+    sed -n '10,14p' "$0"; exit 2
+    ;;
+esac
