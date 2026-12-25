@@ -82,7 +82,7 @@ login() {
     log "Portal: $auth_url"
 
     # 2. Fetch the login page (keeps cookies, reads the form's hidden fields)
-    jar=$(mktemp); trap 'rm -f "$jar"' RETURN
+    jar=$(mktemp) || return 1
     page=$("${CURL[@]}" -c "$jar" -b "$jar" "$auth_url" 2>>"$LOG_FILE")
     magic=$(grep -oP 'name="magic"\s+value="\K[^"]+' <<<"$page" | head -n1)
     redir=$(grep -oP 'name="4Tredir"\s+value="\K[^"]+' <<<"$page" | head -n1)
@@ -99,6 +99,7 @@ login() {
         --data-urlencode "magic=$magic" \
         --data-urlencode "username=$IISER_USER" \
         --data-urlencode "password@-")
+    rm -f "$jar"
 
     # 4. Verify
     sleep 1
